@@ -2,8 +2,7 @@
 # (MPL-2.0 preferred; MPL-2.0 required for Julia ecosystem)
 using Test
 
-include(joinpath(@__DIR__, "..", "src", "HardwareResilience.jl"))
-using .HardwareResilience
+using HardwareResilience
 
 @testset "HardwareResilience.jl" begin
 
@@ -98,6 +97,39 @@ using .HardwareResilience
         g = KernelGuardian("noop_test", :Healthy)
         result = monitor_kernel(g, () -> nothing)
         @test result === nothing
+    end
+
+    @testset "hardware checks return consistent results on any host" begin
+        ecc = check_ecc_memory()
+        @test ecc.present isa Bool
+        @test ecc.error_count >= 0
+
+        raid = check_raid_status()
+        @test raid.status in (:optimal, :degraded, :rebuilding, :none)
+        @test raid.present == (raid.status !== :none)
+
+        @test check_thermal_zones() isa Vector{ThermalZone}
+
+        watchdog = check_watchdog_timers()
+        @test watchdog.present == !isempty(watchdog.devices)
+
+        power = check_redundant_power()
+        @test power.redundant == (power.psu_count >= 2)
+    end
+
+    @testset "detect_resilience and print_resilience_report" begin
+        report = detect_resilience()
+        @test report isa ResilienceReport
+        @test report.overall_resilience in (:high, :medium, :low)
+        @test !isempty(report.findings)
+
+        text = mktemp() do _, io
+            redirect_stdout(() -> print_resilience_report(report), io)
+            seekstart(io)
+            read(io, String)
+        end
+        @test occursin("Hardware Resilience Report", text)
+        @test all(f -> occursin(f, text), report.findings)
     end
 
     @testset "exports are correct" begin
