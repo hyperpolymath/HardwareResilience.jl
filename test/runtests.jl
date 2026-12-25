@@ -132,7 +132,66 @@ using HardwareResilience
         @test all(f -> occursin(f, text), report.findings)
     end
 
-    @testset "exports are correct" begin
+@testset "monitor_kernel rethrows InterruptException at once" begin
+    g = KernelGuardian("interrupt_test"; retry_delay_ms=1)
+    calls = Ref(0)
+    @test_throws InterruptException monitor_kernel(g, () -> (calls[] += 1; throw(InterruptException())))
+    @test calls[] == 1
+    @test g.status === :Healthy
+    @test isempty(g.failure_log)
+end
+
+@testset "thermal zones use the critical trip point" begin
+    mktempdir() do root
+        function zone(name, temp, trips)
+            dir = mkpath(joinpath(root, name))
+            write(joinpath(dir, "type"), "cpu\n")
+            write(joinpath(dir, "temp"), "$temp\n")
+            for (i, (kind, value)) in enumerate(trips)
+                write(joinpath(dir, "trip_point_$(i - 1)_type"), "$kind\n")
+                write(joinpath(dir, "trip_point_$(i - 1)_temp"), "$value\n")
+            end
+        end
+        zone("thermal_zone0", 58000, [("passive", 60000), ("critical", 100000)])
+        zone("thermal_zone1", 95000, [("critical", 100000)])
+        zone("thermal_zone2", 95000, [("passive", 60000)])
+        mkpath(joinpath(root, "cooling_device0"))
+
+        zones = HardwareResilience._read_thermal_zones(root)
+        @test [z.name for z in zones] == ["thermal_zone0", "thermal_zone1", "thermal_zone2"]
+        @test [z.temp_celsius for z in zones] == [58.0, 95.0, 95.0]
+        @test [z.trip_point_celsius for z in zones] == [100.0, 100.0, nothing]
+        @test [z.is_critical for z in zones] == [false, true, false]
+    end
+end
+
+@testset "EDAC errors are counted by kind" begin
+    mktempdir() do root
+        @test !HardwareResilience._read_edac(root).present
+        for (mc, ce, ue) in [("mc0", 3, 0), ("mc1", 2, 1)]
+            dir = mkpath(joinpath(root, mc))
+            write(joinpath(dir, "ce_count"), "$ce\n")
+            write(joinpath(dir, "ue_count"), "$ue\n")
+        end
+        ecc = HardwareResilience._read_edac(root)
+        @test ecc.present
+        @test ecc.error_count == 6
+        @test occursin("5 correctable and 1 uncorrectable", ecc.details)
+    end
+end
+
+@testset "report without thermal zones does not claim OK" begin
+    report = ResilienceReport(detect_resilience().timestamp, false, 0, false, :none, "",
+                              ThermalZone[], true, false, String[], false, 0, :low, String[])
+    text = mktemp() do _, io
+        redirect_stdout(() -> print_resilience_report(report), io)
+        seekstart(io)
+        read(io, String)
+    end
+    @test occursin(r"Thermal: +No data", text)
+end
+
+@testset "exports are correct" begin
         @test isdefined(HardwareResilience, :KernelGuardian)
         @test isdefined(HardwareResilience, :monitor_kernel)
     end

@@ -10,12 +10,15 @@ PMPL-1.0]
 == Overview
 
 HardwareResilience.jl provides the "`Guardian`" logic for long-running
-kernels. It detects hardware faults and handles transparent fallbacks.
+kernels. It retries failing operations, records their failures, and reports on
+the hardware protections it can find on Linux.
 
 == Features
 
 * *KernelGuardian*: Monitor and track the status of critical kernels.
-* *Self-Healing*: Automated error handling and fallback logic.
+* *Self-Healing*: Failed operations are retried with exponential
+backoff, and a degraded guardian returns to healthy on its next success. The
+package does not switch to an alternative operation.
 
 == Installation
 
