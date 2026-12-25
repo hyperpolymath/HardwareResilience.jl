@@ -135,7 +135,8 @@ it is attempted up to `guardian.max_retries` times in all, with exponential
 backoff between attempts. Failures are logged with timestamps. If all attempts
 fail, the guardian transitions to `:Degraded` status and returns `nothing`.
 A successful operation returns a `:Degraded` guardian to `:Healthy`; any other
-status is left unchanged.
+status is left unchanged. An `InterruptException` (Ctrl-C) is not treated as a
+failure: it is rethrown at once.
 
 # Arguments
 - `guardian`: the `KernelGuardian` supervising this operation
@@ -154,6 +155,8 @@ function monitor_kernel(g::KernelGuardian, op)
             end
             return result
         catch e
+            # Ctrl-C is a request to stop, not a fault to retry.
+            e isa InterruptException && rethrow()
             err_msg = sprint(showerror, e)
             push!(g.failure_log, (now(), err_msg))
 
@@ -182,8 +185,8 @@ end
 Detect ECC (Error-Correcting Code) memory by querying the Linux EDAC
 (Error Detection And Correction) subsystem at `/sys/devices/system/edac/`.
 
-Returns whether ECC is present, the correctable error count, and a
-description string.
+Returns whether ECC is present, the total number of logged errors, and a
+description string that counts correctable and uncorrectable errors separately.
 """
 function check_ecc_memory()
     if !Sys.islinux()
@@ -196,8 +199,14 @@ function check_ecc_memory()
         return _check_ecc_via_dmidecode()
     end
 
+    return _read_edac(edac_path)
+end
+
+"""Read memory controller error counts from an EDAC `mc` directory."""
+function _read_edac(edac_path)
     try
-        total_errors = 0
+        correctable = 0
+        uncorrectable = 0
         mc_count = 0
 
         for entry in readdir(edac_path)
@@ -210,7 +219,7 @@ function check_ecc_memory()
                 if isfile(ce_path)
                     ce = tryparse(Int, strip(read(ce_path, String)))
                     if ce !== nothing
-                        total_errors += ce
+                        correctable += ce
                     end
                 end
 
@@ -218,16 +227,17 @@ function check_ecc_memory()
                 ue_path = joinpath(mc_dir, "ue_count")
                 if isfile(ue_path)
                     ue = tryparse(Int, strip(read(ue_path, String)))
-                    if ue !== nothing && ue > 0
-                        total_errors += ue
+                    if ue !== nothing
+                        uncorrectable += ue
                     end
                 end
             end
         end
 
         if mc_count > 0
-            return (present=true, error_count=total_errors,
-                    details="EDAC: $(mc_count) memory controller(s), $(total_errors) correctable error(s)")
+            return (present=true, error_count=correctable + uncorrectable,
+                    details="EDAC: $(mc_count) memory controller(s), " *
+                            "$(correctable) correctable and $(uncorrectable) uncorrectable error(s)")
         end
     catch
     end
@@ -354,7 +364,9 @@ end
     check_thermal_zones() -> Vector{ThermalZone}
 
 Query the Linux thermal subsystem (`/sys/class/thermal/`) for all thermal
-zones. Returns temperature readings, trip points, and critical status.
+zones. Returns temperature readings, critical trip points, and critical status.
+`trip_point_celsius` is the zone's trip point of type `critical`, or `nothing`
+if it has none. `is_critical` is true from 90% of that trip point upwards.
 """
 function check_thermal_zones()
     zones = ThermalZone[]
@@ -367,6 +379,12 @@ function check_thermal_zones()
         return zones
     end
 
+    return _read_thermal_zones(thermal_path)
+end
+
+"""Read every `thermal_zone*` entry in a sysfs thermal directory."""
+function _read_thermal_zones(thermal_path)
+    zones = ThermalZone[]
     try
         for entry in readdir(thermal_path)
             if !startswith(entry, "thermal_zone")
@@ -388,14 +406,7 @@ function check_thermal_zones()
                 0.0
             end
 
-            # Read critical trip point
-            trip_path = joinpath(zone_path, "trip_point_0_temp")
-            trip_c = if isfile(trip_path)
-                raw = tryparse(Int, strip(read(trip_path, String)))
-                raw !== nothing ? raw / 1000.0 : nothing
-            else
-                nothing
-            end
+            trip_c = _critical_trip_point(zone_path)
 
             is_critical = trip_c !== nothing && temp_c >= trip_c * 0.9  # 90% of trip point
 
@@ -405,6 +416,20 @@ function check_thermal_zones()
     end
 
     return zones
+end
+
+"""Return a zone's `critical` trip point in Celsius, or `nothing` if it has none."""
+function _critical_trip_point(zone_path)
+    for entry in readdir(zone_path)
+        m = match(r"^trip_point_(\d+)_type$", entry)
+        m === nothing && continue
+        strip(read(joinpath(zone_path, entry), String)) == "critical" || continue
+        temp_path = joinpath(zone_path, "trip_point_$(m[1])_temp")
+        isfile(temp_path) || continue
+        raw = tryparse(Int, strip(read(temp_path, String)))
+        raw === nothing || return raw / 1000.0
+    end
+    return nothing
 end
 
 # ============================================================================
@@ -551,7 +576,7 @@ function detect_resilience()
     if ecc.present
         push!(findings, "ECC memory detected: $(ecc.details)")
         if ecc.error_count > 0
-            push!(findings, "WARNING: $(ecc.error_count) correctable memory error(s) logged")
+            push!(findings, "WARNING: $(ecc.error_count) memory error(s) logged")
         end
     else
         push!(findings, "No ECC memory detected")
@@ -578,7 +603,9 @@ function detect_resilience()
                   "approaching trip point")
         end
     end
-    if !isempty(thermal_zones) && thermal_ok
+    if isempty(thermal_zones)
+        push!(findings, "No thermal zones available")
+    elseif thermal_ok
         max_temp = maximum(z.temp_celsius for z in thermal_zones)
         push!(findings, "Thermal: $(length(thermal_zones)) zone(s), max $(round(max_temp; digits=1))C - OK")
     end
@@ -604,7 +631,7 @@ function detect_resilience()
     ecc.present && (score += 2)
     raid.present && raid.status == :optimal && (score += 2)
     raid.present && raid.status != :optimal && (score += 1)
-    thermal_ok && (score += 1)
+    !isempty(thermal_zones) && thermal_ok && (score += 1)
     watchdog.present && (score += 1)
     power.redundant && (score += 2)
 
@@ -636,7 +663,8 @@ function print_resilience_report(report::ResilienceReport)
             (report.ecc_error_count > 0 ? " ($(report.ecc_error_count) errors)" : ""))
     println("RAID:            $(report.raid_present ? "$(report.raid_status)" : "None")" *
             (report.raid_present ? " - $(report.raid_details)" : ""))
-    println("Thermal:         $(report.thermal_ok ? "OK" : "WARNING")" *
+    thermal = isempty(report.thermal_zones) ? "No data" : (report.thermal_ok ? "OK" : "WARNING")
+    println("Thermal:         $(thermal)" *
             " ($(length(report.thermal_zones)) zone(s))")
     println("Watchdog:        $(report.watchdog_present ? join(report.watchdog_devices, ", ") : "None")")
     println("Redundant Power: $(report.redundant_power ? "Yes ($(report.psu_count) PSUs)" : "No")")
