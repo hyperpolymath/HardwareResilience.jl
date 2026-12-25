@@ -1,0 +1,20 @@
+= Changelog
+
+== 0.2.0
+
+Breaking changes since 0.1.1:
+
+* `KernelGuardian` statuses are now `:Healthy`, `:Degraded`, `:Failed`,
+  `:Recovering` and `:Unknown`. Version 0.1.1 used `:active`, `:degraded` and
+  `:failed`. Code that compares against the old names must be updated.
+* `KernelGuardian(name, status)` now keeps the status it is given. Version 0.1.1
+  ignored it.
+* `monitor_kernel` rethrows `InterruptException` (Ctrl-C) instead of retrying it.
+* `ThermalZone.trip_point_celsius` is the zone's `critical` trip point, or
+  `nothing` if it has none. It was trip point 0 whatever its type.
+* A host with no thermal zones no longer scores a point for being cool, so its
+  overall rating can be lower.
+
+Also fixed:
+
+* Uncorrectable memory errors are no longer described as correctable.
